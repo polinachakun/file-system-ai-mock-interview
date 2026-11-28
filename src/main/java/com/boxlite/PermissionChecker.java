@@ -25,11 +25,12 @@ public class PermissionChecker {
         if (item.getOwnerId().equals(userId)) {
             return Role.OWNER;
         }
-        Role best = grants.get(new Grant(itemId, userId));
-        if (item.getParentId() != null) {
-            Role inherited = grants.get(new Grant(item.getParentId(), userId));
-            if (inherited != null && (best == null || inherited.ordinal() > best.ordinal())) {
-                best = inherited;
+        // Walk up the whole ancestor chain: grants on any ancestor folder are inherited.
+        Role best = null;
+        for (Long cur = itemId; cur != null; cur = items.get(cur).getParentId()) {
+            Role granted = grants.get(new Grant(cur, userId));
+            if (granted != null && (best == null || granted.ordinal() > best.ordinal())) {
+                best = granted;
             }
         }
         return best;

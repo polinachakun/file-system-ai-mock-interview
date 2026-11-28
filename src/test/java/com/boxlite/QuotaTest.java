@@ -45,4 +45,12 @@ class QuotaTest {
         svc.delete("alice", fid);
         assertDoesNotThrow(() -> svc.upload("alice", aliceRoot, "b.bin", ofSize(80)));
     }
+
+    @Test
+    void duplicateNameDoesNotChargeQuota() {
+        svc.upload("alice", aliceRoot, "a.bin", ofSize(10));
+        assertThrows(Errors.ConflictException.class,
+                () -> svc.upload("alice", aliceRoot, "a.bin", ofSize(10)));
+        assertEquals(10, svc.getUser("alice").getUsedBytes());
+    }
 }

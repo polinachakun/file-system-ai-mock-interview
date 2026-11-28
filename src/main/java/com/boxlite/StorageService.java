@@ -5,7 +5,11 @@ import com.boxlite.Errors.NotFoundException;
 import com.boxlite.Errors.PermissionDeniedException;
 import com.boxlite.Errors.QuotaExceededException;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -16,6 +20,7 @@ public class StorageService {
     final Map<Long, Item> items = new HashMap<>();
     final Map<String, Long> roots = new HashMap<>();
     final Map<Grant, Role> grants = new HashMap<>();
+    private final Map<String, Set<Long>> sharedWith = new HashMap<>();
     private final PermissionChecker perms = new PermissionChecker(items, grants);
 
     // ------------------------------------------------------------------ users
@@ -99,6 +104,9 @@ public class StorageService {
     /** Upload a new file. Storage is charged to the owner of the folder. */
     public long upload(String userId, long parentId, String name, byte[] content) {
         Folder parent = requireFolder(parentId, userId, Role.EDITOR);
+        if (parent.getChildren().containsKey(name)) {      // check before charging quota
+            throw new ConflictException("'" + name + "' already exists in folder " + parentId);
+        }
         User owner = users.get(parent.getOwnerId());
         charge(owner, content.length);
         BoxFile f = new BoxFile(name, owner.getUserId(), parentId, new FileVersion(1, content, userId));
@@ -108,32 +116,50 @@ public class StorageService {
 
     public int uploadNewVersion(String userId, long fileId, byte[] content) {
         BoxFile f = requireFile(fileId, userId, Role.EDITOR);
-        User owner = users.get(f.getOwnerId());
-        charge(owner, content.length);
-        FileVersion v = new FileVersion(f.current().version() + 1, content, userId);
+        return appendVersion(f, content, userId);
+    }
+
+    /** Restores an old version by appending a copy of it as the new current version. */
+    public int restoreVersion(String userId, long fileId, int version) {
+        BoxFile f = requireFile(fileId, userId, Role.EDITOR);   // permission first
+        FileVersion old = findVersion(f, version);              // then NotFound
+        return appendVersion(f, old.content(), userId);         // then quota
+    }
+
+    private int appendVersion(BoxFile f, byte[] content, String authorId) {
+        charge(users.get(f.getOwnerId()), content.length);
+        FileVersion v = new FileVersion(f.current().version() + 1, content.clone(), authorId);
         f.getVersions().add(v);
         return v.version();
     }
 
+    private FileVersion findVersion(BoxFile f, int version) {
+        for (FileVersion v : f.getVersions()) {
+            if (v.version() == version) return v;
+        }
+        throw new NotFoundException("version " + version + " of file " + f.getItemId());
+    }
+
     private void charge(User user, long nbytes) {
-        if (user.getUsedBytes() + nbytes >= user.getQuotaBytes()) {
+        if (user.getUsedBytes() + nbytes > user.getQuotaBytes()) {
             throw new QuotaExceededException(user.getUserId() + ": " + user.getUsedBytes()
                     + "+" + nbytes + " > " + user.getQuotaBytes());
         }
         user.setUsedBytes(user.getUsedBytes() + nbytes);
     }
 
+    /** Return previously charged bytes to the user (never below zero). */
+    private void release(User user, long nbytes) {
+        user.setUsedBytes(Math.max(0, user.getUsedBytes() - nbytes));
+    }
+
     // ------------------------------------------------------------------- read
     public byte[] download(String userId, long fileId) {
-        return requireFile(fileId, userId, Role.VIEWER).current().content();
+        return requireFile(fileId, userId, Role.VIEWER).current().content().clone();
     }
 
     public byte[] download(String userId, long fileId, int version) {
-        BoxFile f = requireFile(fileId, userId, Role.VIEWER);
-        for (FileVersion v : f.getVersions()) {
-            if (v.version() == version) return v.content();
-        }
-        throw new NotFoundException("version " + version + " of file " + fileId);
+        return findVersion(requireFile(fileId, userId, Role.VIEWER), version).content().clone();
     }
 
     public List<String> listFolder(String userId, long folderId) {
@@ -159,6 +185,9 @@ public class StorageService {
             for (Long childId : new ArrayList<>(folder.getChildren().values())) {
                 deleteRecursive(items.get(childId));
             }
+        } else if (item instanceof BoxFile file) {
+            long nbytes = file.getVersions().stream().mapToLong(FileVersion::size).sum();
+            release(users.get(file.getOwnerId()), nbytes);
         }
         items.remove(item.getItemId());
     }
@@ -170,6 +199,7 @@ public class StorageService {
         if (!users.containsKey(targetUser)) throw new NotFoundException("user " + targetUser);
         if (role == Role.OWNER) throw new IllegalArgumentException("cannot grant OWNER");
         grants.put(new Grant(itemId, targetUser), role);
+        sharedWith.computeIfAbsent(targetUser, k -> new HashSet<>()).add(itemId);
     }
 
     // ----------------------------------------------------------------- search
@@ -180,11 +210,18 @@ public class StorageService {
     public List<Long> search(String userId, String query) {
         String q = query.toLowerCase();
         List<Long> results = new ArrayList<>();
-        for (Map.Entry<Long, Item> e : items.entrySet()) {
-            Item item = e.getValue();
-            if (item instanceof BoxFile && item.getName().toLowerCase().contains(q)
-                    && perms.can(e.getKey(), userId, Role.VIEWER)) {
-                results.add(e.getKey());
+        Deque<Long> pending = new ArrayDeque<>(sharedWith.getOrDefault(userId, Set.of()));
+        Long root = roots.get(userId);
+        if (root != null) pending.add(root);
+        Set<Long> visited = new HashSet<>();
+        while (!pending.isEmpty()) {
+            Long id = pending.pop();
+            Item item = items.get(id);
+            if (item == null || !visited.add(id)) continue;
+            if (item instanceof Folder folder) {
+                pending.addAll(folder.getChildren().values());
+            } else if (item instanceof BoxFile && item.getName().toLowerCase().contains(q)) {
+                results.add(id);
             }
         }
         results.sort(null);

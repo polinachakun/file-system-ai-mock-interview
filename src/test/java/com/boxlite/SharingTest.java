@@ -57,4 +57,13 @@ class SharingTest {
         assertEquals(List.of(a), svc.search("alice", "report"));
         assertEquals(List.of(), svc.search("bob", "report"));
     }
+
+    @Test
+    void grantOnFolderAppliesToDeeplyNestedFiles() {
+        long team = svc.createFolder("alice", aliceRoot, "team");
+        long q1 = svc.createFolder("alice", team, "q1");
+        long fid = svc.upload("alice", q1, "plan.txt", bytes("p"));
+        svc.share("alice", team, "bob", Role.VIEWER);
+        assertArrayEquals(bytes("p"), svc.download("bob", fid));
+    }
 }
